@@ -1,6 +1,7 @@
 {
-  "name": "rainradar",
+  "name": "raincheck",
   "author": "Portavion",
+  "license": "MIT",
   "version": "1.0.0",
   "keywords": [
     "pebble-app"
@@ -15,9 +16,10 @@
     "pako": "^2.2.0"
   },
   "pebble": {
-    "displayName": "Rainradar",
+    "displayName": "Raincheck",
     "uuid": "7c3e1a90-6b2f-4d8a-9c1e-2f4a8b0d5e17",
     "sdkVersion": "3",
+    "manifestVersion": 2,
     "enableMultiJS": true,
     "targetPlatforms": [
       "emery"

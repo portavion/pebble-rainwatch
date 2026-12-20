@@ -102,7 +102,7 @@ static void draw_title(GContext *ctx, int y, GColor color, bool show_hint) {
   graphics_context_set_text_color(ctx, color);
   graphics_draw_text(
     ctx,
-    "Rainradar",
+    "Raincheck",
     fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD),
     GRect(10, y, SPLASH_W - 20, 28),
     GTextOverflowModeTrailingEllipsis,

@@ -13,6 +13,10 @@
 #define MAX_BLOB_BYTES 36000
 #define INBOX_TARGET 4800
 #define OUTBOX_SIZE 256
+#define PLAY_STEP_MS 450
+#define PLAY_END_PAUSE_MS 950
+#define PLAY_MAX_MS 90000
+#define LONG_CLICK_MS 500
 
 static const int16_t SLOT_OFFSETS[SLOT_COUNT] = {
   -60, -45, -30, -15, 0, 15, 30, 45, 60
@@ -89,6 +93,11 @@ static int s_watchdog_retries;
 static AppTimer *s_watchdog_timer;
 static bool s_fast_comm;
 static AppTimer *s_sniff_timer;
+static bool s_playing;
+static AppTimer *s_play_timer;
+static uint32_t s_play_elapsed_ms;
+static GPoint s_play_pts[3] = {{6, 11}, {14, 16}, {6, 21}};
+static GPath *s_play_icon_path;
 
 static void mark_ui_dirty(void) {
   if (s_rain_layer) {
@@ -371,21 +380,112 @@ static void step_cursor(int dir) {
   go_cursor(next);
 }
 
+static int find_first_ready_slot(void) {
+  int i;
+  for (i = 0; i < SLOT_COUNT; i++) {
+    if (s_slots[i].state == SLOT_READY) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+static int find_next_ready_slot(int after) {
+  int i;
+  for (i = after + 1; i < SLOT_COUNT; i++) {
+    if (s_slots[i].state == SLOT_READY) {
+      return i;
+    }
+  }
+  for (i = 0; i < after; i++) {
+    if (s_slots[i].state == SLOT_READY) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+static bool is_last_ready_slot(int slot) {
+  int i;
+  for (i = slot + 1; i < SLOT_COUNT; i++) {
+    if (s_slots[i].state == SLOT_READY) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static void stop_playback(void) {
+  cancel_timer(&s_play_timer);
+  if (s_playing) {
+    s_playing = false;
+    s_play_elapsed_ms = 0;
+    mark_ui_dirty();
+  }
+}
+
+static void play_tick_cb(void *context) {
+  (void)context;
+  s_play_timer = NULL;
+  if (!s_playing) {
+    return;
+  }
+  if (s_play_elapsed_ms >= PLAY_MAX_MS) {
+    stop_playback();
+    return;
+  }
+  int next = find_next_ready_slot(s_cursor);
+  if (next >= 0) {
+    s_cursor = next;
+    s_global_err = ERR_NONE;
+    mark_ui_dirty();
+  }
+  uint32_t delay = (next >= 0 && is_last_ready_slot(next)) ? PLAY_END_PAUSE_MS : PLAY_STEP_MS;
+  s_play_elapsed_ms += delay;
+  s_play_timer = app_timer_register(delay, play_tick_cb, NULL);
+}
+
+static void start_playback(void) {
+  if (!s_map_bitmap || s_refreshing) {
+    return;
+  }
+  int first = find_first_ready_slot();
+  if (first < 0) {
+    return;
+  }
+  s_playing = true;
+  s_play_elapsed_ms = 0;
+  s_global_err = ERR_NONE;
+  cancel_timer(&s_watchdog_timer);
+  s_cursor = first;
+  mark_ui_dirty();
+  uint32_t delay = is_last_ready_slot(s_cursor) ? PLAY_END_PAUSE_MS : PLAY_STEP_MS;
+  s_play_elapsed_ms += delay;
+  cancel_timer(&s_play_timer);
+  s_play_timer = app_timer_register(delay, play_tick_cb, NULL);
+}
+
 static void up_click(ClickRecognizerRef recognizer, void *context) {
   (void)recognizer;
   (void)context;
+  stop_playback();
   step_cursor(1);
 }
 
 static void down_click(ClickRecognizerRef recognizer, void *context) {
   (void)recognizer;
   (void)context;
+  stop_playback();
   step_cursor(-1);
 }
 
 static void select_click(ClickRecognizerRef recognizer, void *context) {
   (void)recognizer;
   (void)context;
+  if (s_playing) {
+    stop_playback();
+    return;
+  }
   if (s_global_err != ERR_NONE || s_slots[s_cursor].state == SLOT_GAP) {
     request_current_slot(true);
     return;
@@ -397,10 +497,21 @@ static void select_click(ClickRecognizerRef recognizer, void *context) {
   go_cursor(NOW_INDEX);
 }
 
+static void select_long_click(ClickRecognizerRef recognizer, void *context) {
+  (void)recognizer;
+  (void)context;
+  if (s_playing) {
+    stop_playback();
+  } else {
+    start_playback();
+  }
+}
+
 static void click_config(void *context) {
   window_single_click_subscribe(BUTTON_ID_UP, up_click);
   window_single_click_subscribe(BUTTON_ID_DOWN, down_click);
   window_single_click_subscribe(BUTTON_ID_SELECT, select_click);
+  window_long_click_subscribe(BUTTON_ID_SELECT, LONG_CLICK_MS, select_long_click, NULL);
 }
 
 static int slot_from(DictionaryIterator *iter) {
@@ -517,6 +628,7 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
   Tuple *reset_t = dict_find(iter, MESSAGE_KEY_Reset);
   if (reset_t) {
     int32_t mode = reset_t->value->int32;
+    stop_playback();
     free_recv();
     clear_all_slots();
     if (mode >= 2) {
@@ -670,6 +782,7 @@ static void inbox_dropped(AppMessageResult reason, void *context) {
 static void bt_handler(bool connected) {
   s_bt_connected = connected;
   if (!connected) {
+    stop_playback();
     cancel_timer(&s_outbox_timer);
     cancel_timer(&s_watchdog_timer);
     splash_dismiss_now();
@@ -870,7 +983,7 @@ static void footer_update(Layer *layer, GContext *ctx) {
       c = GColorChromeYellow;
     }
     if (i == s_cursor) {
-      graphics_context_set_fill_color(ctx, GColorWhite);
+      graphics_context_set_fill_color(ctx, s_playing ? GColorChromeYellow : GColorWhite);
       graphics_fill_rect(ctx, GRect(x, 1, 20, 2), 0, GCornerNone);
       graphics_context_set_fill_color(ctx, c);
       graphics_fill_rect(ctx, GRect(x, 3, 20, 3), 0, GCornerNone);
@@ -967,12 +1080,19 @@ static void footer_update(Layer *layer, GContext *ctx) {
     badge_col = GColorSunsetOrange;
   }
 
+  int left_x = 6;
+  if (s_playing && s_play_icon_path) {
+    graphics_context_set_fill_color(ctx, GColorChromeYellow);
+    gpath_draw_filled(ctx, s_play_icon_path);
+    left_x = 18;
+  }
+
   graphics_context_set_text_color(ctx, GColorWhite);
   graphics_draw_text(
     ctx,
     left_buf,
     fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD),
-    GRect(6, 5, 134, 22),
+    GRect(left_x, 5, 140 - left_x, 22),
     GTextOverflowModeTrailingEllipsis,
     GTextAlignmentLeft,
     NULL
@@ -1014,6 +1134,9 @@ static void window_load(Window *window) {
   layer_set_update_proc(s_footer_layer, footer_update);
   layer_add_child(root, s_footer_layer);
 
+  static const GPathInfo play_icon_info = {.num_points = 3, .points = s_play_pts};
+  s_play_icon_path = gpath_create(&play_icon_info);
+
   s_bt_connected = connection_service_peek_pebble_app_connection();
   connection_service_subscribe((ConnectionHandlers){
     .pebble_app_connection_handler = bt_handler
@@ -1029,10 +1152,15 @@ static void window_load(Window *window) {
 static void window_unload(Window *window) {
   (void)window;
   connection_service_unsubscribe();
+  stop_playback();
   cancel_timer(&s_outbox_timer);
   cancel_timer(&s_watchdog_timer);
   set_fast_comm(false);
   splash_deinit();
+  if (s_play_icon_path) {
+    gpath_destroy(s_play_icon_path);
+    s_play_icon_path = NULL;
+  }
   drop_map();
   free_recv();
   clear_all_slots();

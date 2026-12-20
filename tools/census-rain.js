@@ -11,7 +11,7 @@ var MAX = 40000;
 function get(url) {
   return new Promise(function (resolve, reject) {
     https
-      .get(url, { headers: { "User-Agent": "Rainradar/1.0" } }, function (res) {
+      .get(url, { headers: { "User-Agent": "Raincheck/1.0" } }, function (res) {
         var chunks = [];
         res.on("data", function (c) {
           chunks.push(c);

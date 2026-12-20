@@ -1,4 +1,4 @@
-var CACHE_KEY = "rainradar-geocode";
+var CACHE_KEY = "raincheck-geocode";
 var NOMINATIM =
   "https://nominatim.openstreetmap.org/search?format=json&limit=1&q=";
 
