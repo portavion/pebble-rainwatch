@@ -12,7 +12,7 @@ Pebble Time 2 app that shows rain radar around your phone's GPS fix, or a locati
   <img src="store/screenshot-5-splash.png" alt="Raincheck launch splash" width="200" />
 </p>
 
-Source: [github.com/Portavion/pebble-raincheck](https://github.com/Portavion/pebble-raincheck).
+Pebble App Store: [apps.repebble.com/e3f1c265e70045559ae6d2d5](https://apps.repebble.com/e3f1c265e70045559ae6d2d5) · Source: [github.com/Portavion/pebble-raincheck](https://github.com/Portavion/pebble-raincheck).
 
 Past frames come from [RainViewer](https://www.rainviewer.com/) at zoom 7, cropped into the zoom-9 map. Nowcast frames come from [LibreWXR](https://librewxr.net/) (EUMETNET OPERA, CC-BY-4.0) at zoom 9. If RainViewer is down, past slots use LibreWXR. If LibreWXR is down, future slots show "no data".
 
