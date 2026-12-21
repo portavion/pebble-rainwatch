@@ -19,9 +19,9 @@ var CHUNK = 4000;
 var MAX_PREFETCH_CONCURRENCY = 4;
 var CATALOG_TTL_MS = 10 * 60 * 1000;
 var RADAR_CACHE_TTL_MS = 4 * 60 * 1000;
-var MAP_CACHE_KEY = "raincheck-map-v2";
-var GPS_CACHE_KEY = "raincheck-gps-v1";
-var RADAR_CACHE_KEY = "raincheck-slots-v1";
+var MAP_CACHE_KEY = "rainwatch-map-v2";
+var GPS_CACHE_KEY = "rainwatch-gps-v1";
+var RADAR_CACHE_KEY = "rainwatch-slots-v1";
 var MAP_CACHE_LIMIT = 3;
 var RETRY_DELAYS = [80, 180, 400, 700, 1100, 1500];
 var LIBRE = "https://api.librewxr.net/public/weather-maps.json";
@@ -468,7 +468,7 @@ function xhr(url, type, done, osm) {
   try {
     req.setRequestHeader(
       "User-Agent",
-      "Raincheck/1.0 (https://github.com/Portavion/pebble-raincheck)"
+      "Rainwatch/1.0 (https://github.com/Portavion/pebble-rainwatch)"
     );
   } catch (e) {}
   var finished = false;

@@ -1,7 +1,7 @@
 module.exports = [
   {
     type: "heading",
-    defaultValue: "Raincheck"
+    defaultValue: "Rainwatch"
   },
   {
     type: "section",
