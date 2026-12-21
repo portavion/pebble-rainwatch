@@ -1,8 +1,18 @@
 # Raincheck
 
+![Raincheck for Pebble Time 2](store/banner-720x320.png)
+
 Pebble Time 2 app that shows rain radar around your phone's GPS fix, or a location you set. The phone downloads a street basemap at zoom 9 (about 50 km, a Greater London-sized window) as a 4-bit 200x200 PNG and streams each time slot's radar layer as compact RLE bytes overlaid directly on the watch. Up and Down step across the last hour and the next hour in 15-minute increments, Select jumps to the latest observed frame (or refreshes when already at Now), and long-pressing Select plays an animated loop across all loaded slots.
 
-Source: [github.com/Portavion/pebble-rain-radar](https://github.com/Portavion/pebble-rain-radar).
+<p align="center">
+  <img src="store/screenshot-1-loop.gif" alt="Raincheck animated -60m to +60m radar loop" width="200" />
+  &nbsp;
+  <img src="store/screenshot-2-rain.png" alt="Raincheck approaching rain cells" width="200" />
+  &nbsp;
+  <img src="store/screenshot-5-splash.png" alt="Raincheck launch splash" width="200" />
+</p>
+
+Source: [github.com/Portavion/pebble-raincheck](https://github.com/Portavion/pebble-raincheck).
 
 Past frames come from [RainViewer](https://www.rainviewer.com/) at zoom 7, cropped into the zoom-9 map. Nowcast frames come from [LibreWXR](https://librewxr.net/) (EUMETNET OPERA, CC-BY-4.0) at zoom 9. If RainViewer is down, past slots use LibreWXR. If LibreWXR is down, future slots show "no data".
 

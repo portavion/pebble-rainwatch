@@ -468,7 +468,7 @@ function xhr(url, type, done, osm) {
   try {
     req.setRequestHeader(
       "User-Agent",
-      "Raincheck/1.0 (https://github.com/Portavion/pebble-rain-radar)"
+      "Raincheck/1.0 (https://github.com/Portavion/pebble-raincheck)"
     );
   } catch (e) {}
   var finished = false;

@@ -9,7 +9,7 @@
   "private": true,
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Portavion/pebble-rain-radar.git"
+    "url": "git+https://github.com/Portavion/pebble-raincheck.git"
   },
   "dependencies": {
     "@rebble/clay": "^1.1.0",
