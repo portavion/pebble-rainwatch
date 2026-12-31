@@ -66,6 +66,26 @@ module.exports = [
     ]
   },
   {
+    type: "section",
+    items: [
+      {
+        type: "heading",
+        defaultValue: "Map"
+      },
+      {
+        type: "slider",
+        messageKey: "Zoom",
+        label: "Map zoom level",
+        defaultValue: 9,
+        min: 1,
+        max: 15,
+        step: 1,
+        description:
+          "1 = very wide (continent), 15 = street level. Default 9. Also adjustable on the watch in zoom mode (double-press Select)."
+      }
+    ]
+  },
+  {
     type: "submit",
     defaultValue: "Save"
   }

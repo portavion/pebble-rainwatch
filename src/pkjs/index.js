@@ -27,6 +27,9 @@ function detectRadarPx() {
 }
 
 var RADAR_PX = detectRadarPx();
+var ZOOM_MIN = 1;
+var ZOOM_MAX = 15;
+var DEFAULT_ZOOM = catalog.VIEW_ZOOM;
 var CHUNK = 4000;
 var MAX_PREFETCH_CONCURRENCY = 4;
 var CATALOG_TTL_MS = 10 * 60 * 1000;
@@ -124,8 +127,51 @@ function getStorage() {
   }
 }
 
+function clampZoom(value) {
+  var n = parseInt(value, 10);
+  if (!isFinite(n)) {
+    return DEFAULT_ZOOM;
+  }
+  if (n < ZOOM_MIN) {
+    return ZOOM_MIN;
+  }
+  if (n > ZOOM_MAX) {
+    return ZOOM_MAX;
+  }
+  return n;
+}
+
+function readClaySettings() {
+  var st = getStorage();
+  if (!st || !st.getItem) {
+    return {};
+  }
+  try {
+    return JSON.parse(st.getItem(location.STORAGE_KEY) || "null") || {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function storedZoom() {
+  var raw = readClaySettings();
+  return clampZoom(raw.Zoom == null ? DEFAULT_ZOOM : raw.Zoom);
+}
+
+function saveStoredZoom(z) {
+  var st = getStorage();
+  if (!st || !st.setItem) {
+    return;
+  }
+  try {
+    var raw = readClaySettings();
+    raw.Zoom = clampZoom(z);
+    st.setItem(location.STORAGE_KEY, JSON.stringify(raw));
+  } catch (e) {}
+}
+
 function coordKey(lat, lon) {
-  return lat.toFixed(3) + ":" + lon.toFixed(3) + ":z" + catalog.VIEW_ZOOM + ":" + RADAR_PX;
+  return lat.toFixed(3) + ":" + lon.toFixed(3) + ":z" + state.view.zoom + ":" + RADAR_PX;
 }
 
 function loadCachedMap(key) {
@@ -357,7 +403,7 @@ function activeOrigin() {
 function hasAnyNowcast() {
   var s;
   for (s = catalog.NOW + 1; s < catalog.OFFSETS.length; s++) {
-    if (catalog.pickRadar(state.rvCatalog, state.libreCatalog, s)) {
+    if (catalog.pickRadar(state.rvCatalog, state.libreCatalog, s, state.view.zoom)) {
       return 1;
     }
   }
@@ -761,6 +807,7 @@ function sendHello(sessionId) {
   hello[keys.SessionId] = sessionId;
   hello[keys.Status] = 0;
   hello[keys.Origin] = origin;
+  hello[keys.Zoom] = state.view.zoom;
   hello[keys.HasNowcast] = hasAnyNowcast();
   queueMessage(hello, {
     high: true,
@@ -796,7 +843,9 @@ function slotCacheKey(cand) {
     ":" +
     state.view.lat.toFixed(3) +
     ":" +
-    state.view.lon.toFixed(3)
+    state.view.lon.toFixed(3) +
+    ":z" +
+    state.view.zoom
   );
 }
 
@@ -865,7 +914,12 @@ function deliverSlot(cursor, sessionId, high, done) {
     if (done) done();
     return;
   }
-  var candidates = catalog.pickRadarCandidates(state.rvCatalog, state.libreCatalog, cursor);
+  var candidates = catalog.pickRadarCandidates(
+    state.rvCatalog,
+    state.libreCatalog,
+    cursor,
+    state.view.zoom
+  );
   var catalogsPending = !state.rvDone || !state.libreDone;
   if (!candidates.length) {
     // Wait for the other catalog if it is still in flight; only send gap once both settled.
@@ -1077,6 +1131,7 @@ function applySaved() {
   state.locMode = saved.mode;
   state.view.lat = saved.lat;
   state.view.lon = saved.lon;
+  state.view.zoom = storedZoom();
   if (state.locMode === "gps") {
     var cached = loadCachedGps();
     if (cached) {
@@ -1168,6 +1223,7 @@ function startSession(resetMap, runLocate, locateWaitMs) {
     var rst = {};
     rst[keys.SessionId] = sid;
     rst[keys.Reset] = resetMap ? 2 : 1;
+    rst[keys.Zoom] = state.view.zoom;
     queueMessage(rst, {
       high: true,
       isLive: function () {
@@ -1334,6 +1390,17 @@ Pebble.addEventListener("appmessage", function (e) {
   var gen = reqId !== undefined ? reqId : state.inflight + 1;
   state.inflight = gen;
   state.want = { cursor: cursor, gen: gen };
+
+  var zoomIn = getKey(payload, "Zoom");
+  if (zoomIn !== undefined) {
+    var newZoom = clampZoom(zoomIn);
+    if (newZoom !== state.view.zoom) {
+      state.view.zoom = newZoom;
+      saveStoredZoom(newZoom);
+      startSession(true, false);
+      return;
+    }
+  }
 
   if (getKey(payload, "IsMap") === 1) {
     state.mapSentKey = null;

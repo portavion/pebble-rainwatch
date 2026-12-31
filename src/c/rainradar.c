@@ -17,6 +17,10 @@
 #define PLAY_END_PAUSE_MS 950
 #define PLAY_MAX_MS 90000
 #define LONG_CLICK_MS 500
+#define ZOOM_MIN 1
+#define ZOOM_MAX 15
+#define ZOOM_DEFAULT 9
+#define ZOOM_PERSIST_KEY 0x525A4F4D
 
 static const int16_t SLOT_OFFSETS[SLOT_COUNT] = {
   -60, -45, -30, -15, 0, 15, 30, 45, 60
@@ -89,6 +93,10 @@ static GlobalError s_global_err = ERR_NONE;
 
 static bool s_pending_want;
 static bool s_pending_refresh;
+static bool s_pending_zoom;
+static bool s_zoom_mode;
+static int s_zoom = ZOOM_DEFAULT;
+static int s_zoom_inflight;
 static int s_outbox_retries;
 static AppTimer *s_outbox_timer;
 static int s_watchdog_retries;
@@ -242,10 +250,43 @@ static uint8_t *alloc_with_evict(size_t bytes, int keep_slot) {
 
 static void send_request_now(void);
 
+static int clamp_zoom(int z) {
+  if (z < ZOOM_MIN) {
+    return ZOOM_MIN;
+  }
+  if (z > ZOOM_MAX) {
+    return ZOOM_MAX;
+  }
+  return z;
+}
+
+static void apply_remote_zoom(int z) {
+  z = clamp_zoom(z);
+  if (z != s_zoom) {
+    s_zoom = z;
+    persist_write_int(ZOOM_PERSIST_KEY, s_zoom);
+    mark_ui_dirty();
+  }
+}
+
+static void set_user_zoom(int z) {
+  z = clamp_zoom(z);
+  if (z == s_zoom) {
+    return;
+  }
+  s_zoom = z;
+  persist_write_int(ZOOM_PERSIST_KEY, s_zoom);
+  s_pending_zoom = true;
+  s_pending_want = true;
+  s_outbox_retries = 0;
+  send_request_now();
+  mark_ui_dirty();
+}
+
 static void outbox_retry_cb(void *context) {
   (void)context;
   s_outbox_timer = NULL;
-  if (s_pending_want && s_bt_connected) {
+  if ((s_pending_want || s_pending_zoom) && s_bt_connected) {
     send_request_now();
   }
 }
@@ -319,12 +360,16 @@ static void send_request_now(void) {
   dict_write_int32(iter, MESSAGE_KEY_SlotWanted, s_cursor);
   dict_write_uint32(iter, MESSAGE_KEY_RequestId, s_request_id);
   dict_write_int32(iter, MESSAGE_KEY_Slot, s_cursor);
+  if (s_pending_zoom) {
+    dict_write_int32(iter, MESSAGE_KEY_Zoom, s_zoom);
+  }
   if (s_pending_refresh) {
     dict_write_uint32(iter, MESSAGE_KEY_Refresh, 1);
   }
   if (!s_map_bitmap) {
     dict_write_uint32(iter, MESSAGE_KEY_IsMap, 1);
   }
+  s_zoom_inflight = s_pending_zoom ? s_zoom : 0;
   res = app_message_outbox_send();
   if (res != APP_MSG_OK) {
     schedule_outbox_retry();
@@ -470,6 +515,10 @@ static void start_playback(void) {
 static void up_click(ClickRecognizerRef recognizer, void *context) {
   (void)recognizer;
   (void)context;
+  if (s_zoom_mode) {
+    set_user_zoom(s_zoom + 1);
+    return;
+  }
   stop_playback();
   step_cursor(1);
 }
@@ -477,6 +526,10 @@ static void up_click(ClickRecognizerRef recognizer, void *context) {
 static void down_click(ClickRecognizerRef recognizer, void *context) {
   (void)recognizer;
   (void)context;
+  if (s_zoom_mode) {
+    set_user_zoom(s_zoom - 1);
+    return;
+  }
   stop_playback();
   step_cursor(-1);
 }
@@ -484,6 +537,11 @@ static void down_click(ClickRecognizerRef recognizer, void *context) {
 static void select_click(ClickRecognizerRef recognizer, void *context) {
   (void)recognizer;
   (void)context;
+  if (s_zoom_mode) {
+    s_zoom_mode = false;
+    mark_ui_dirty();
+    return;
+  }
   if (s_playing) {
     stop_playback();
     return;
@@ -502,11 +560,19 @@ static void select_click(ClickRecognizerRef recognizer, void *context) {
 static void select_long_click(ClickRecognizerRef recognizer, void *context) {
   (void)recognizer;
   (void)context;
-  if (s_playing) {
-    stop_playback();
-  } else {
-    start_playback();
+  if (s_zoom_mode) {
+    s_zoom_mode = false;
+    mark_ui_dirty();
+    return;
   }
+  if (s_playing) {
+    // Another long press while the animation is running switches to zoom mode.
+    stop_playback();
+    s_zoom_mode = true;
+    mark_ui_dirty();
+    return;
+  }
+  start_playback();
 }
 
 static void click_config(void *context) {
@@ -604,6 +670,11 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
   }
   if (sid > s_session_id) {
     s_session_id = sid;
+  }
+
+  Tuple *zoom_t = dict_find(iter, MESSAGE_KEY_Zoom);
+  if (zoom_t) {
+    apply_remote_zoom((int)zoom_t->value->int32);
   }
 
   Tuple *ready = dict_find(iter, MESSAGE_KEY_JSReady);
@@ -760,17 +831,28 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
 static void outbox_sent(DictionaryIterator *iter, void *context) {
   (void)iter;
   (void)context;
-  s_pending_want = false;
+  int sent_zoom = s_zoom_inflight;
+  s_zoom_inflight = 0;
+  bool zoom_newer = s_pending_zoom && s_zoom != sent_zoom;
   s_pending_refresh = false;
+  if (!zoom_newer) {
+    s_pending_zoom = false;
+    s_pending_want = false;
+    s_outbox_retries = 0;
+    cancel_timer(&s_outbox_timer);
+    return;
+  }
+  // A newer zoom level was chosen while the previous AppMessage was in flight.
+  s_pending_want = true;
   s_outbox_retries = 0;
-  cancel_timer(&s_outbox_timer);
+  send_request_now();
 }
 
 static void outbox_failed(DictionaryIterator *iter, AppMessageResult reason, void *context) {
   (void)iter;
   (void)reason;
   (void)context;
-  if (s_pending_want) {
+  if (s_pending_want || s_pending_zoom) {
     schedule_outbox_retry();
   }
 }
@@ -1088,9 +1170,16 @@ static void footer_update(Layer *layer, GContext *ctx) {
     snprintf(left_buf, sizeof(left_buf), "Now");
   }
 
+  if (s_zoom_mode) {
+    snprintf(left_buf, sizeof(left_buf), "Zoom %d", s_zoom);
+  }
+
   const char *badge = "...";
   GColor badge_col = GColorYellow;
-  if (s_refreshing) {
+  if (s_zoom_mode) {
+    badge = "ZOOM";
+    badge_col = GColorCyan;
+  } else if (s_refreshing) {
     badge = "SYNC";
     badge_col = GColorYellow;
   } else if (sd->state == SLOT_READY) {
@@ -1209,6 +1298,9 @@ static void window_unload(Window *window) {
 }
 
 static void init(void) {
+  if (persist_exists(ZOOM_PERSIST_KEY)) {
+    s_zoom = clamp_zoom((int)persist_read_int(ZOOM_PERSIST_KEY));
+  }
   // Shift BLE radio into reduced sniff interval (~20ms vs ~400ms) immediately on launch
   // so the initial phone handshake, basemap, and radar transfer at full speed.
   set_fast_comm(true);
