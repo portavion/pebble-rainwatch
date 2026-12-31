@@ -17,6 +17,10 @@
 #define PLAY_END_PAUSE_MS 950
 #define PLAY_MAX_MS 90000
 #define LONG_CLICK_MS 500
+#define ZOOM_MIN 1
+#define ZOOM_MAX 15
+#define ZOOM_DEFAULT 9
+#define ZOOM_PERSIST_KEY 0x525A4F4D
 
 static const int16_t SLOT_OFFSETS[SLOT_COUNT] = {
   -60, -45, -30, -15, 0, 15, 30, 45, 60
@@ -66,6 +70,8 @@ typedef struct {
 } RecvState;
 
 static Window *s_window;
+static int s_radar_px = RADAR_PX;
+static bool s_is_round;
 static BitmapLayer *s_map_layer;
 static Layer *s_rain_layer;
 static Layer *s_cross_layer;
@@ -87,6 +93,10 @@ static GlobalError s_global_err = ERR_NONE;
 
 static bool s_pending_want;
 static bool s_pending_refresh;
+static bool s_pending_zoom;
+static bool s_zoom_mode;
+static int s_zoom = ZOOM_DEFAULT;
+static int s_zoom_inflight;
 static int s_outbox_retries;
 static AppTimer *s_outbox_timer;
 static int s_watchdog_retries;
@@ -240,10 +250,43 @@ static uint8_t *alloc_with_evict(size_t bytes, int keep_slot) {
 
 static void send_request_now(void);
 
+static int clamp_zoom(int z) {
+  if (z < ZOOM_MIN) {
+    return ZOOM_MIN;
+  }
+  if (z > ZOOM_MAX) {
+    return ZOOM_MAX;
+  }
+  return z;
+}
+
+static void apply_remote_zoom(int z) {
+  z = clamp_zoom(z);
+  if (z != s_zoom) {
+    s_zoom = z;
+    persist_write_int(ZOOM_PERSIST_KEY, s_zoom);
+    mark_ui_dirty();
+  }
+}
+
+static void set_user_zoom(int z) {
+  z = clamp_zoom(z);
+  if (z == s_zoom) {
+    return;
+  }
+  s_zoom = z;
+  persist_write_int(ZOOM_PERSIST_KEY, s_zoom);
+  s_pending_zoom = true;
+  s_pending_want = true;
+  s_outbox_retries = 0;
+  send_request_now();
+  mark_ui_dirty();
+}
+
 static void outbox_retry_cb(void *context) {
   (void)context;
   s_outbox_timer = NULL;
-  if (s_pending_want && s_bt_connected) {
+  if ((s_pending_want || s_pending_zoom) && s_bt_connected) {
     send_request_now();
   }
 }
@@ -317,12 +360,16 @@ static void send_request_now(void) {
   dict_write_int32(iter, MESSAGE_KEY_SlotWanted, s_cursor);
   dict_write_uint32(iter, MESSAGE_KEY_RequestId, s_request_id);
   dict_write_int32(iter, MESSAGE_KEY_Slot, s_cursor);
+  if (s_pending_zoom) {
+    dict_write_int32(iter, MESSAGE_KEY_Zoom, s_zoom);
+  }
   if (s_pending_refresh) {
     dict_write_uint32(iter, MESSAGE_KEY_Refresh, 1);
   }
   if (!s_map_bitmap) {
     dict_write_uint32(iter, MESSAGE_KEY_IsMap, 1);
   }
+  s_zoom_inflight = s_pending_zoom ? s_zoom : 0;
   res = app_message_outbox_send();
   if (res != APP_MSG_OK) {
     schedule_outbox_retry();
@@ -468,6 +515,10 @@ static void start_playback(void) {
 static void up_click(ClickRecognizerRef recognizer, void *context) {
   (void)recognizer;
   (void)context;
+  if (s_zoom_mode) {
+    set_user_zoom(s_zoom + 1);
+    return;
+  }
   stop_playback();
   step_cursor(1);
 }
@@ -475,6 +526,10 @@ static void up_click(ClickRecognizerRef recognizer, void *context) {
 static void down_click(ClickRecognizerRef recognizer, void *context) {
   (void)recognizer;
   (void)context;
+  if (s_zoom_mode) {
+    set_user_zoom(s_zoom - 1);
+    return;
+  }
   stop_playback();
   step_cursor(-1);
 }
@@ -482,6 +537,11 @@ static void down_click(ClickRecognizerRef recognizer, void *context) {
 static void select_click(ClickRecognizerRef recognizer, void *context) {
   (void)recognizer;
   (void)context;
+  if (s_zoom_mode) {
+    s_zoom_mode = false;
+    mark_ui_dirty();
+    return;
+  }
   if (s_playing) {
     stop_playback();
     return;
@@ -500,11 +560,19 @@ static void select_click(ClickRecognizerRef recognizer, void *context) {
 static void select_long_click(ClickRecognizerRef recognizer, void *context) {
   (void)recognizer;
   (void)context;
-  if (s_playing) {
-    stop_playback();
-  } else {
-    start_playback();
+  if (s_zoom_mode) {
+    s_zoom_mode = false;
+    mark_ui_dirty();
+    return;
   }
+  if (s_playing) {
+    // Another long press while the animation is running switches to zoom mode.
+    stop_playback();
+    s_zoom_mode = true;
+    mark_ui_dirty();
+    return;
+  }
+  start_playback();
 }
 
 static void click_config(void *context) {
@@ -602,6 +670,11 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
   }
   if (sid > s_session_id) {
     s_session_id = sid;
+  }
+
+  Tuple *zoom_t = dict_find(iter, MESSAGE_KEY_Zoom);
+  if (zoom_t) {
+    apply_remote_zoom((int)zoom_t->value->int32);
   }
 
   Tuple *ready = dict_find(iter, MESSAGE_KEY_JSReady);
@@ -758,17 +831,28 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
 static void outbox_sent(DictionaryIterator *iter, void *context) {
   (void)iter;
   (void)context;
-  s_pending_want = false;
+  int sent_zoom = s_zoom_inflight;
+  s_zoom_inflight = 0;
+  bool zoom_newer = s_pending_zoom && s_zoom != sent_zoom;
   s_pending_refresh = false;
+  if (!zoom_newer) {
+    s_pending_zoom = false;
+    s_pending_want = false;
+    s_outbox_retries = 0;
+    cancel_timer(&s_outbox_timer);
+    return;
+  }
+  // A newer zoom level was chosen while the previous AppMessage was in flight.
+  s_pending_want = true;
   s_outbox_retries = 0;
-  cancel_timer(&s_outbox_timer);
+  send_request_now();
 }
 
 static void outbox_failed(DictionaryIterator *iter, AppMessageResult reason, void *context) {
   (void)iter;
   (void)reason;
   (void)context;
-  if (s_pending_want) {
+  if (s_pending_want || s_pending_zoom) {
     schedule_outbox_retry();
   }
 }
@@ -797,8 +881,10 @@ static void bt_handler(bool connected) {
   }
 }
 
-// Render RLE rain overlay directly into the Emery 8-bit framebuffer.
-// Zero allocations, <0.5ms per frame switch.
+// Render RLE rain overlay directly into the framebuffer.
+// Zero allocations, <0.5ms per frame switch. The phone encodes the RLE at the
+// same canvas size the watch renders (200 on emery, 260 on gabbro), so pixels
+// are written 1:1 with no scaling.
 static void rain_update(Layer *layer, GContext *ctx) {
   (void)layer;
   SlotData *sd = &s_slots[s_cursor];
@@ -809,11 +895,13 @@ static void rain_update(Layer *layer, GContext *ctx) {
   if (!fb) {
     return;
   }
+  const int radar_px = s_radar_px;
+  const int radar_pixels = radar_px * radar_px;
   const uint8_t *rle = sd->rle;
   int len = sd->rle_len;
   int i = 0;
   int pos = 0;
-  while (i < len && pos < RADAR_PIXELS) {
+  while (i < len && pos < radar_pixels) {
     uint8_t b = rle[i++];
     if (b < 0x40) {
       pos += (int)b + 1;
@@ -833,10 +921,10 @@ static void rain_update(Layer *layer, GContext *ctx) {
         continue;
       }
       uint8_t col = RAIN_ARGB[lvl];
-      while (run > 0 && pos < RADAR_PIXELS) {
-        int y = pos / RADAR_PX;
-        int x = pos - y * RADAR_PX;
-        int span = RADAR_PX - x;
+      while (run > 0 && pos < radar_pixels) {
+        int y = pos / radar_px;
+        int x = pos - y * radar_px;
+        int span = radar_px - x;
         if (span > run) {
           span = run;
         }
@@ -859,16 +947,23 @@ static void rain_update(Layer *layer, GContext *ctx) {
 
 static void cross_update(Layer *layer, GContext *ctx) {
   (void)layer;
+  int cx = s_radar_px / 2;
+  int cy = s_radar_px / 2;
+  int outer = (s_radar_px * 6 + 100) / 200;
+  int inner = (s_radar_px * 4 + 100) / 200;
   graphics_context_set_stroke_color(ctx, GColorBlack);
-  graphics_draw_line(ctx, GPoint(94, 100), GPoint(106, 100));
-  graphics_draw_line(ctx, GPoint(100, 94), GPoint(100, 106));
+  graphics_draw_line(ctx, GPoint(cx - outer, cy), GPoint(cx + outer, cy));
+  graphics_draw_line(ctx, GPoint(cx, cy - outer), GPoint(cx, cy + outer));
   graphics_context_set_stroke_color(ctx, GColorRed);
-  graphics_draw_line(ctx, GPoint(96, 100), GPoint(104, 100));
-  graphics_draw_line(ctx, GPoint(100, 96), GPoint(100, 104));
+  graphics_draw_line(ctx, GPoint(cx - inner, cy), GPoint(cx + inner, cy));
+  graphics_draw_line(ctx, GPoint(cx, cy - inner), GPoint(cx, cy + inner));
 }
 
 static void draw_pill(GContext *ctx, const char *text, GColor bg, GColor fg, GColor border) {
-  GRect box = GRect(24, 6, 152, 22);
+  // Emery: 152x22 at (24, 6). Gabbro (round): narrower in the safe top-center area.
+  int w = s_is_round ? 160 : 152;
+  int y = s_is_round ? 28 : 6;
+  GRect box = GRect((s_radar_px - w) / 2, y, w, 22);
   graphics_context_set_fill_color(ctx, bg);
   graphics_fill_rect(ctx, box, 4, GCornersAll);
   graphics_context_set_stroke_color(ctx, border);
@@ -878,7 +973,7 @@ static void draw_pill(GContext *ctx, const char *text, GColor bg, GColor fg, GCo
     ctx,
     text,
     fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD),
-    GRect(28, 7, 144, 18),
+    GRect(box.origin.x + 4, y + 1, w - 8, 18),
     GTextOverflowModeTrailingEllipsis,
     GTextAlignmentCenter,
     NULL
@@ -916,7 +1011,9 @@ static void status_update(Layer *layer, GContext *ctx) {
   }
 
   // No basemap yet: draw centered startup card with explicit live stage.
-  GRect card = GRect(14, 62, 172, 68);
+  GRect card = s_is_round ? GRect(30, 96, 200, 68) : GRect(14, 62, 172, 68);
+  GRect title_rect = s_is_round ? GRect(38, 104, 184, 24) : GRect(20, 70, 160, 24);
+  GRect sub_rect = s_is_round ? GRect(38, 132, 184, 22) : GRect(20, 98, 160, 22);
   graphics_context_set_fill_color(ctx, GColorWhite);
   graphics_fill_rect(ctx, card, 5, GCornersAll);
   graphics_context_set_stroke_color(ctx, GColorBlack);
@@ -946,7 +1043,7 @@ static void status_update(Layer *layer, GContext *ctx) {
     ctx,
     title,
     fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD),
-    GRect(20, 70, 160, 24),
+    title_rect,
     GTextOverflowModeTrailingEllipsis,
     GTextAlignmentCenter,
     NULL
@@ -955,7 +1052,7 @@ static void status_update(Layer *layer, GContext *ctx) {
     ctx,
     sub,
     fonts_get_system_font(FONT_KEY_GOTHIC_14),
-    GRect(20, 98, 160, 22),
+    sub_rect,
     GTextOverflowModeTrailingEllipsis,
     GTextAlignmentCenter,
     NULL
@@ -964,15 +1061,21 @@ static void status_update(Layer *layer, GContext *ctx) {
 
 static void footer_update(Layer *layer, GContext *ctx) {
   GRect bounds = layer_get_bounds(layer);
+  int fw = bounds.size.w;
+  int corner = s_is_round ? 4 : 0;
   graphics_context_set_fill_color(ctx, GColorBlack);
-  graphics_fill_rect(ctx, bounds, 0, GCornerNone);
+  graphics_fill_rect(ctx, bounds, corner, s_is_round ? GCornersAll : GCornerNone);
 
   // Top 6px: 9-slot timeline bar showing cache status + rain presence at a glance.
   // 1px black top border separates the bar from white map land.
-  // 9 segments across 200px: x = 2 + i * 22, width = 20.
+  // Emery (fw=200): 9 segments, x = 2 + i * 22, width = 20.
+  // Gabbro (fw=164): 9 segments, x = 2 + i * 18, width = 16.
+  const int bar_margin = 2;
+  const int bar_gap = 2;
+  int seg_w = (fw - 2 * bar_margin - (SLOT_COUNT - 1) * bar_gap) / SLOT_COUNT;
   int i;
   for (i = 0; i < SLOT_COUNT; i++) {
-    int x = 2 + i * 22;
+    int x = bar_margin + i * (seg_w + bar_gap);
     SlotState sst = s_slots[i].state;
     GColor c = GColorDarkGray;
     if (sst == SLOT_READY) {
@@ -984,23 +1087,28 @@ static void footer_update(Layer *layer, GContext *ctx) {
     }
     if (i == s_cursor) {
       graphics_context_set_fill_color(ctx, s_playing ? GColorChromeYellow : GColorWhite);
-      graphics_fill_rect(ctx, GRect(x, 1, 20, 2), 0, GCornerNone);
+      graphics_fill_rect(ctx, GRect(x, 1, seg_w, 2), 0, GCornerNone);
       graphics_context_set_fill_color(ctx, c);
-      graphics_fill_rect(ctx, GRect(x, 3, 20, 3), 0, GCornerNone);
+      graphics_fill_rect(ctx, GRect(x, 3, seg_w, 3), 0, GCornerNone);
     } else {
       graphics_context_set_fill_color(ctx, c);
-      graphics_fill_rect(ctx, GRect(x, 3, 20, 2), 0, GCornerNone);
+      graphics_fill_rect(ctx, GRect(x, 3, seg_w, 2), 0, GCornerNone);
     }
   }
 
   // Bottom 22px: Time + offset on left, explicit status badge (RAIN / DRY / ... / N/A) on right.
+  GFont font = fonts_get_system_font(s_is_round ? FONT_KEY_GOTHIC_14_BOLD : FONT_KEY_GOTHIC_18_BOLD);
+  int text_y = s_is_round ? 6 : 5;
+  int text_h = s_is_round ? 18 : 22;
+  GRect full_text = GRect(4, text_y, fw - 8, text_h);
+
   if (!s_bt_connected) {
     graphics_context_set_text_color(ctx, GColorSunsetOrange);
     graphics_draw_text(
       ctx,
       "No phone",
-      fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD),
-      GRect(4, 5, 192, 22),
+      font,
+      full_text,
       GTextOverflowModeTrailingEllipsis,
       GTextAlignmentCenter,
       NULL
@@ -1013,8 +1121,8 @@ static void footer_update(Layer *layer, GContext *ctx) {
     graphics_draw_text(
       ctx,
       "Connecting...",
-      fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD),
-      GRect(4, 5, 192, 22),
+      font,
+      full_text,
       GTextOverflowModeTrailingEllipsis,
       GTextAlignmentCenter,
       NULL
@@ -1030,8 +1138,8 @@ static void footer_update(Layer *layer, GContext *ctx) {
     graphics_draw_text(
       ctx,
       msg,
-      fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD),
-      GRect(4, 5, 192, 22),
+      font,
+      full_text,
       GTextOverflowModeTrailingEllipsis,
       GTextAlignmentCenter,
       NULL
@@ -1062,9 +1170,16 @@ static void footer_update(Layer *layer, GContext *ctx) {
     snprintf(left_buf, sizeof(left_buf), "Now");
   }
 
+  if (s_zoom_mode) {
+    snprintf(left_buf, sizeof(left_buf), "Zoom %d", s_zoom);
+  }
+
   const char *badge = "...";
   GColor badge_col = GColorYellow;
-  if (s_refreshing) {
+  if (s_zoom_mode) {
+    badge = "ZOOM";
+    badge_col = GColorCyan;
+  } else if (s_refreshing) {
     badge = "SYNC";
     badge_col = GColorYellow;
   } else if (sd->state == SLOT_READY) {
@@ -1080,6 +1195,7 @@ static void footer_update(Layer *layer, GContext *ctx) {
     badge_col = GColorSunsetOrange;
   }
 
+  int badge_x = fw - 60;
   int left_x = 6;
   if (s_playing && s_play_icon_path) {
     graphics_context_set_fill_color(ctx, GColorChromeYellow);
@@ -1091,8 +1207,8 @@ static void footer_update(Layer *layer, GContext *ctx) {
   graphics_draw_text(
     ctx,
     left_buf,
-    fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD),
-    GRect(left_x, 5, 140 - left_x, 22),
+    font,
+    GRect(left_x, text_y, badge_x - left_x, text_h),
     GTextOverflowModeTrailingEllipsis,
     GTextAlignmentLeft,
     NULL
@@ -1102,8 +1218,8 @@ static void footer_update(Layer *layer, GContext *ctx) {
   graphics_draw_text(
     ctx,
     badge,
-    fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD),
-    GRect(140, 5, 54, 22),
+    font,
+    GRect(badge_x, text_y, 54, text_h),
     GTextOverflowModeTrailingEllipsis,
     GTextAlignmentRight,
     NULL
@@ -1112,25 +1228,35 @@ static void footer_update(Layer *layer, GContext *ctx) {
 
 static void window_load(Window *window) {
   Layer *root = window_get_root_layer(window);
+  GRect root_bounds = layer_get_bounds(root);
   window_set_background_color(window, GColorWhite);
 
-  s_map_layer = bitmap_layer_create(GRect(0, 0, RADAR_PX, RADAR_PX));
+  // Emery: 200x228 with a 200x200 radar and a 200x28 footer below it.
+  // Gabbro: 260x260 round; radar fills the whole canvas and the footer is a
+  // narrower centered overlay near the bottom so its text stays inside the circle.
+  s_is_round = (root_bounds.size.w == root_bounds.size.h);
+  s_radar_px = root_bounds.size.w;
+  GRect footer_frame = s_is_round
+                         ? GRect((s_radar_px - 164) / 2, 200, 164, FOOTER_PX)
+                         : GRect(0, s_radar_px, s_radar_px, FOOTER_PX);
+
+  s_map_layer = bitmap_layer_create(GRect(0, 0, s_radar_px, s_radar_px));
   bitmap_layer_set_background_color(s_map_layer, GColorLightGray);
   layer_add_child(root, bitmap_layer_get_layer(s_map_layer));
 
-  s_rain_layer = layer_create(GRect(0, 0, RADAR_PX, RADAR_PX));
+  s_rain_layer = layer_create(GRect(0, 0, s_radar_px, s_radar_px));
   layer_set_update_proc(s_rain_layer, rain_update);
   layer_add_child(root, s_rain_layer);
 
-  s_cross_layer = layer_create(GRect(0, 0, RADAR_PX, RADAR_PX));
+  s_cross_layer = layer_create(GRect(0, 0, s_radar_px, s_radar_px));
   layer_set_update_proc(s_cross_layer, cross_update);
   layer_add_child(root, s_cross_layer);
 
-  s_status_layer = layer_create(GRect(0, 0, RADAR_PX, RADAR_PX));
+  s_status_layer = layer_create(GRect(0, 0, s_radar_px, s_radar_px));
   layer_set_update_proc(s_status_layer, status_update);
   layer_add_child(root, s_status_layer);
 
-  s_footer_layer = layer_create(GRect(0, RADAR_PX, RADAR_PX, FOOTER_PX));
+  s_footer_layer = layer_create(footer_frame);
   layer_set_update_proc(s_footer_layer, footer_update);
   layer_add_child(root, s_footer_layer);
 
@@ -1172,6 +1298,9 @@ static void window_unload(Window *window) {
 }
 
 static void init(void) {
+  if (persist_exists(ZOOM_PERSIST_KEY)) {
+    s_zoom = clamp_zoom((int)persist_read_int(ZOOM_PERSIST_KEY));
+  }
   // Shift BLE radio into reduced sniff interval (~20ms vs ~400ms) immediately on launch
   // so the initial phone handshake, basemap, and radar transfer at full speed.
   set_fast_comm(true);

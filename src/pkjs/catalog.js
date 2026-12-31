@@ -6,8 +6,9 @@ var RV_ZOOM_CAP = 7;
 var LIBRE_ZOOM_CAP = 9;
 var TILE_SIZE = 256;
 
-function sourceZoom(cap) {
-  return Math.min(VIEW_ZOOM, cap);
+function sourceZoom(cap, viewZoom) {
+  var vz = viewZoom == null ? VIEW_ZOOM : viewZoom;
+  return Math.min(vz, cap);
 }
 
 function warmSet(cursor) {
@@ -126,8 +127,9 @@ function pickFrame(catalog, cursor) {
   return nearestInPool(poolForCursor(catalog, cursor), target, catalog.origin);
 }
 
-function pickRadarCandidates(rvCatalog, libreCatalog, cursor) {
+function pickRadarCandidates(rvCatalog, libreCatalog, cursor, viewZoom) {
   var list = [];
+  var vz = viewZoom == null ? VIEW_ZOOM : viewZoom;
   if (cursor > NOW) {
     if (libreCatalog) {
       var nowcast = pickFrame(libreCatalog, cursor);
@@ -135,7 +137,7 @@ function pickRadarCandidates(rvCatalog, libreCatalog, cursor) {
         list.push({
           cat: libreCatalog,
           frame: nowcast,
-          zoom: sourceZoom(LIBRE_ZOOM_CAP),
+          zoom: sourceZoom(LIBRE_ZOOM_CAP, vz),
           source: "libre"
         });
       }
@@ -146,7 +148,7 @@ function pickRadarCandidates(rvCatalog, libreCatalog, cursor) {
         list.push({
           cat: rvCatalog,
           frame: rvNowcast,
-          zoom: sourceZoom(RV_ZOOM_CAP),
+          zoom: sourceZoom(RV_ZOOM_CAP, vz),
           source: "rv"
         });
       }
@@ -159,7 +161,7 @@ function pickRadarCandidates(rvCatalog, libreCatalog, cursor) {
       list.push({
         cat: rvCatalog,
         frame: rv,
-        zoom: sourceZoom(RV_ZOOM_CAP),
+        zoom: sourceZoom(RV_ZOOM_CAP, vz),
         source: "rv"
       });
     }
@@ -170,7 +172,7 @@ function pickRadarCandidates(rvCatalog, libreCatalog, cursor) {
       list.push({
         cat: libreCatalog,
         frame: alt,
-        zoom: sourceZoom(LIBRE_ZOOM_CAP),
+        zoom: sourceZoom(LIBRE_ZOOM_CAP, vz),
         source: "libre"
       });
     }
@@ -178,8 +180,8 @@ function pickRadarCandidates(rvCatalog, libreCatalog, cursor) {
   return list;
 }
 
-function pickRadar(rvCatalog, libreCatalog, cursor) {
-  var list = pickRadarCandidates(rvCatalog, libreCatalog, cursor);
+function pickRadar(rvCatalog, libreCatalog, cursor, viewZoom) {
+  var list = pickRadarCandidates(rvCatalog, libreCatalog, cursor, viewZoom);
   return list.length ? list[0] : null;
 }
 
