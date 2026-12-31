@@ -3,10 +3,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SPLASH_W 200
-#define SPLASH_H 228
-#define SPLASH_MAP_CENTER_X 100
-#define SPLASH_MAP_CENTER_Y 100
 #define SPLASH_FRAME_MS 33
 #define SPLASH_SLOW_HINT_MS 2200
 #define SPLASH_PERSIST_KEY 0x5252414E
@@ -31,6 +27,12 @@ static const int32_t EXIT_DUR_MS[SPLASH_COUNT] = {340, 360, 360};
 
 static Layer *s_layer;
 static AppTimer *s_timer;
+static int s_w = 200;
+static int s_h = 228;
+static int s_map_cx = 100;
+static int s_map_cy = 100;
+static int s_voff = 0;
+static bool s_is_round;
 static SplashVariant s_variant = SPLASH_CLOUD;
 static SplashPhase s_phase = SPLASH_IDLE;
 static bool s_ready;
@@ -104,7 +106,7 @@ static void draw_title(GContext *ctx, int y, GColor color, bool show_hint) {
     ctx,
     "Rainwatch",
     fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD),
-    GRect(10, y, SPLASH_W - 20, 28),
+    GRect(10, y, s_w - 20, 28),
     GTextOverflowModeTrailingEllipsis,
     GTextAlignmentCenter,
     NULL
@@ -114,7 +116,7 @@ static void draw_title(GContext *ctx, int y, GColor color, bool show_hint) {
       ctx,
       "Fetching radar...",
       fonts_get_system_font(FONT_KEY_GOTHIC_14),
-      GRect(10, y + 26, SPLASH_W - 20, 18),
+      GRect(10, y + 26, s_w - 20, 18),
       GTextOverflowModeTrailingEllipsis,
       GTextAlignmentCenter,
       NULL
@@ -201,12 +203,12 @@ static void draw_splash_cloud(GContext *ctx) {
   int32_t exit_t = s_phase == SPLASH_EXIT
                      ? progress_1024(s_exit_elapsed_ms, 0, EXIT_DUR_MS[SPLASH_CLOUD])
                      : 0;
-  int slide_y = -((SPLASH_H * ease_in_cubic(exit_t)) / 1024);
+  int slide_y = -((s_h * ease_in_cubic(exit_t)) / 1024);
 
   graphics_context_set_fill_color(ctx, GColorVividCerulean);
-  graphics_fill_rect(ctx, GRect(0, slide_y, SPLASH_W, SPLASH_H), 0, GCornerNone);
+  graphics_fill_rect(ctx, GRect(0, slide_y, s_w, s_h), 0, GCornerNone);
   graphics_context_set_fill_color(ctx, GColorBlack);
-  graphics_fill_rect(ctx, GRect(0, slide_y + SPLASH_H - 3, SPLASH_W, 3), 0, GCornerNone);
+  graphics_fill_rect(ctx, GRect(0, slide_y + s_h - 3, s_w, 3), 0, GCornerNone);
 
   int32_t pop = ease_out_back(progress_1024(s_elapsed_ms, 0, 380));
   int32_t scale = (pop * 1150) / 1024;
@@ -215,13 +217,13 @@ static void draw_splash_cloud(GContext *ctx) {
     int32_t ang = ((s_elapsed_ms - 380) * TRIG_MAX_ANGLE) / 1500;
     bob = (sin_lookup(ang) * 3) / TRIG_MAX_RATIO;
   }
-  draw_cloud_shape(ctx, SPLASH_W / 2, 86 + bob + slide_y, scale);
+  draw_cloud_shape(ctx, s_w / 2, 86 + bob + slide_y + s_voff, scale);
 
   if (s_elapsed_ms > 240) {
     int i;
     for (i = 0; i < 3; i++) {
       int32_t local = (s_elapsed_ms - 240 + i * 180) % 540;
-      int dy = 118 + (local * 36) / 540 + slide_y;
+      int dy = 118 + (local * 36) / 540 + slide_y + s_voff;
       int32_t sc = 1024;
       if (local < 108) {
         sc = (local * 1024) / 108;
@@ -230,14 +232,14 @@ static void draw_splash_cloud(GContext *ctx) {
       }
       int r = (5 * sc) / 1024;
       if (r >= 2) {
-        draw_teardrop(ctx, SPLASH_W / 2 + (i - 1) * 26, dy, r, GColorWhite);
+        draw_teardrop(ctx, s_w / 2 + (i - 1) * 26, dy, r, GColorWhite);
       }
     }
   }
 
   if (s_elapsed_ms > 120) {
     bool show_hint = !s_ready && s_elapsed_ms > SPLASH_SLOW_HINT_MS;
-    draw_title(ctx, 174 + slide_y, GColorBlack, show_hint);
+    draw_title(ctx, 174 + slide_y + s_voff, GColorBlack, show_hint);
   }
 }
 
@@ -248,7 +250,7 @@ static void fill_iris_mask_outside(GContext *ctx, int cx, int cy, int radius) {
   }
   uint32_t r2 = (uint32_t)radius * (uint32_t)radius;
   int y;
-  for (y = 0; y < SPLASH_H; y++) {
+  for (y = 0; y < s_h; y++) {
     GBitmapDataRowInfo info = gbitmap_get_data_row_info(fb, (uint16_t)y);
     int min_x = info.min_x;
     int max_x = info.max_x + 1;
@@ -280,8 +282,9 @@ static void fill_iris_mask_outside(GContext *ctx, int cx, int cy, int radius) {
 }
 
 static void draw_splash_radar(GContext *ctx) {
-  const int cx = SPLASH_MAP_CENTER_X;
-  const int cy = SPLASH_MAP_CENTER_Y;
+  const int cx = s_map_cx;
+  const int cy = s_map_cy;
+  const int title_y = s_is_round ? 10 : 192;
 
   if (s_phase == SPLASH_EXIT) {
     int32_t exit_t = progress_1024(s_exit_elapsed_ms, 0, EXIT_DUR_MS[SPLASH_RADAR]);
@@ -303,13 +306,13 @@ static void draw_splash_radar(GContext *ctx) {
     graphics_draw_circle(ctx, GPoint(cx, cy), (uint16_t)iris_r);
 
     if (iris_r < 92) {
-      draw_title(ctx, 192, GColorCeleste, false);
+      draw_title(ctx, title_y, GColorCeleste, false);
     }
     return;
   }
 
   graphics_context_set_fill_color(ctx, GColorOxfordBlue);
-  graphics_fill_rect(ctx, GRect(0, 0, SPLASH_W, SPLASH_H), 0, GCornerNone);
+  graphics_fill_rect(ctx, GRect(0, 0, s_w, s_h), 0, GCornerNone);
 
   int32_t ring_p = ease_out_back(progress_1024(s_elapsed_ms, 0, 320));
   int outer_r = clamp_i32((84 * ring_p) / 1024, 4, 94);
@@ -393,7 +396,8 @@ static void draw_splash_radar(GContext *ctx) {
   graphics_fill_circle(ctx, GPoint(cx, cy), 4);
 
   bool show_hint = !s_ready && s_elapsed_ms > SPLASH_SLOW_HINT_MS;
-  draw_title(ctx, 192 - (show_hint ? 12 : 0), GColorCeleste, show_hint);
+  int end_title_y = s_is_round ? title_y : 192 - (show_hint ? 12 : 0);
+  draw_title(ctx, end_title_y, GColorCeleste, show_hint);
 }
 
 static void build_umbrella_paths(int cx, int base_y, int rx, int ry, int scallop_h) {
@@ -441,12 +445,12 @@ static void draw_splash_umbrella(GContext *ctx) {
   int32_t exit_t = s_phase == SPLASH_EXIT
                      ? progress_1024(s_exit_elapsed_ms, 0, EXIT_DUR_MS[SPLASH_UMBRELLA])
                      : 0;
-  int slide_y = -((SPLASH_H * ease_in_cubic(exit_t)) / 1024);
+  int slide_y = -((s_h * ease_in_cubic(exit_t)) / 1024);
 
   graphics_context_set_fill_color(ctx, GColorVividCerulean);
-  graphics_fill_rect(ctx, GRect(0, slide_y, SPLASH_W, SPLASH_H), 0, GCornerNone);
+  graphics_fill_rect(ctx, GRect(0, slide_y, s_w, s_h), 0, GCornerNone);
   graphics_context_set_fill_color(ctx, GColorBlack);
-  graphics_fill_rect(ctx, GRect(0, slide_y + SPLASH_H - 3, SPLASH_W, 3), 0, GCornerNone);
+  graphics_fill_rect(ctx, GRect(0, slide_y + s_h - 3, s_w, 3), 0, GCornerNone);
 
   int32_t rise = ease_out_cubic(progress_1024(s_elapsed_ms, 0, 210));
   int32_t open = 225 + (799 * ease_out_back(progress_1024(s_elapsed_ms, 120, 300))) / 1024;
@@ -458,8 +462,8 @@ static void draw_splash_umbrella(GContext *ctx) {
     bob = (sin_lookup(ang) * 2) / TRIG_MAX_RATIO;
   }
 
-  int cx = SPLASH_W / 2;
-  int uy = 114 + ((1024 - rise) * 62) / 1024 + bob + slide_y;
+  int cx = s_w / 2;
+  int uy = 114 + ((1024 - rise) * 62) / 1024 + bob + slide_y + s_voff;
   int rx = clamp_i32((46 * open) / 1024, 9, 54);
   int ry = (36 * (737 + (287 * clamp_i32(open, 0, 1024)) / 1024)) / 1024;
   int base_y = uy + 2;
@@ -556,7 +560,7 @@ static void draw_splash_umbrella(GContext *ctx) {
 
   if (s_elapsed_ms > 140) {
     bool show_hint = !s_ready && s_elapsed_ms > SPLASH_SLOW_HINT_MS;
-    draw_title(ctx, 174 + slide_y, GColorBlack, show_hint);
+    draw_title(ctx, 174 + slide_y + s_voff, GColorBlack, show_hint);
   }
 }
 
@@ -645,6 +649,13 @@ static SplashVariant pick_variant(void) {
 
 void splash_init(Layer *root_layer) {
   splash_deinit();
+  GRect rb = layer_get_bounds(root_layer);
+  s_w = rb.size.w;
+  s_h = rb.size.h;
+  s_is_round = (s_w == s_h);
+  s_map_cx = s_w / 2;
+  s_map_cy = s_is_round ? s_h / 2 : 100;
+  s_voff = s_is_round ? (s_h - 228) / 2 : 0;
   s_variant = pick_variant();
   s_phase = SPLASH_INTRO;
   s_ready = false;
@@ -658,7 +669,7 @@ void splash_init(Layer *root_layer) {
   s_canopy_path = gpath_create(&canopy_info);
   s_center_path = gpath_create(&center_info);
 
-  s_layer = layer_create(GRect(0, 0, SPLASH_W, SPLASH_H));
+  s_layer = layer_create(GRect(0, 0, s_w, s_h));
   layer_set_update_proc(s_layer, splash_update);
   layer_add_child(root_layer, s_layer);
   s_timer = app_timer_register(SPLASH_FRAME_MS, splash_tick, NULL);

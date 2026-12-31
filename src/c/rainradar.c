@@ -66,6 +66,8 @@ typedef struct {
 } RecvState;
 
 static Window *s_window;
+static int s_radar_px = RADAR_PX;
+static bool s_is_round;
 static BitmapLayer *s_map_layer;
 static Layer *s_rain_layer;
 static Layer *s_cross_layer;
@@ -797,8 +799,10 @@ static void bt_handler(bool connected) {
   }
 }
 
-// Render RLE rain overlay directly into the Emery 8-bit framebuffer.
-// Zero allocations, <0.5ms per frame switch.
+// Render RLE rain overlay directly into the framebuffer.
+// Zero allocations, <0.5ms per frame switch. The phone encodes the RLE at the
+// same canvas size the watch renders (200 on emery, 260 on gabbro), so pixels
+// are written 1:1 with no scaling.
 static void rain_update(Layer *layer, GContext *ctx) {
   (void)layer;
   SlotData *sd = &s_slots[s_cursor];
@@ -809,11 +813,13 @@ static void rain_update(Layer *layer, GContext *ctx) {
   if (!fb) {
     return;
   }
+  const int radar_px = s_radar_px;
+  const int radar_pixels = radar_px * radar_px;
   const uint8_t *rle = sd->rle;
   int len = sd->rle_len;
   int i = 0;
   int pos = 0;
-  while (i < len && pos < RADAR_PIXELS) {
+  while (i < len && pos < radar_pixels) {
     uint8_t b = rle[i++];
     if (b < 0x40) {
       pos += (int)b + 1;
@@ -833,10 +839,10 @@ static void rain_update(Layer *layer, GContext *ctx) {
         continue;
       }
       uint8_t col = RAIN_ARGB[lvl];
-      while (run > 0 && pos < RADAR_PIXELS) {
-        int y = pos / RADAR_PX;
-        int x = pos - y * RADAR_PX;
-        int span = RADAR_PX - x;
+      while (run > 0 && pos < radar_pixels) {
+        int y = pos / radar_px;
+        int x = pos - y * radar_px;
+        int span = radar_px - x;
         if (span > run) {
           span = run;
         }
@@ -859,16 +865,23 @@ static void rain_update(Layer *layer, GContext *ctx) {
 
 static void cross_update(Layer *layer, GContext *ctx) {
   (void)layer;
+  int cx = s_radar_px / 2;
+  int cy = s_radar_px / 2;
+  int outer = (s_radar_px * 6 + 100) / 200;
+  int inner = (s_radar_px * 4 + 100) / 200;
   graphics_context_set_stroke_color(ctx, GColorBlack);
-  graphics_draw_line(ctx, GPoint(94, 100), GPoint(106, 100));
-  graphics_draw_line(ctx, GPoint(100, 94), GPoint(100, 106));
+  graphics_draw_line(ctx, GPoint(cx - outer, cy), GPoint(cx + outer, cy));
+  graphics_draw_line(ctx, GPoint(cx, cy - outer), GPoint(cx, cy + outer));
   graphics_context_set_stroke_color(ctx, GColorRed);
-  graphics_draw_line(ctx, GPoint(96, 100), GPoint(104, 100));
-  graphics_draw_line(ctx, GPoint(100, 96), GPoint(100, 104));
+  graphics_draw_line(ctx, GPoint(cx - inner, cy), GPoint(cx + inner, cy));
+  graphics_draw_line(ctx, GPoint(cx, cy - inner), GPoint(cx, cy + inner));
 }
 
 static void draw_pill(GContext *ctx, const char *text, GColor bg, GColor fg, GColor border) {
-  GRect box = GRect(24, 6, 152, 22);
+  // Emery: 152x22 at (24, 6). Gabbro (round): narrower in the safe top-center area.
+  int w = s_is_round ? 160 : 152;
+  int y = s_is_round ? 28 : 6;
+  GRect box = GRect((s_radar_px - w) / 2, y, w, 22);
   graphics_context_set_fill_color(ctx, bg);
   graphics_fill_rect(ctx, box, 4, GCornersAll);
   graphics_context_set_stroke_color(ctx, border);
@@ -878,7 +891,7 @@ static void draw_pill(GContext *ctx, const char *text, GColor bg, GColor fg, GCo
     ctx,
     text,
     fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD),
-    GRect(28, 7, 144, 18),
+    GRect(box.origin.x + 4, y + 1, w - 8, 18),
     GTextOverflowModeTrailingEllipsis,
     GTextAlignmentCenter,
     NULL
@@ -916,7 +929,9 @@ static void status_update(Layer *layer, GContext *ctx) {
   }
 
   // No basemap yet: draw centered startup card with explicit live stage.
-  GRect card = GRect(14, 62, 172, 68);
+  GRect card = s_is_round ? GRect(30, 96, 200, 68) : GRect(14, 62, 172, 68);
+  GRect title_rect = s_is_round ? GRect(38, 104, 184, 24) : GRect(20, 70, 160, 24);
+  GRect sub_rect = s_is_round ? GRect(38, 132, 184, 22) : GRect(20, 98, 160, 22);
   graphics_context_set_fill_color(ctx, GColorWhite);
   graphics_fill_rect(ctx, card, 5, GCornersAll);
   graphics_context_set_stroke_color(ctx, GColorBlack);
@@ -946,7 +961,7 @@ static void status_update(Layer *layer, GContext *ctx) {
     ctx,
     title,
     fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD),
-    GRect(20, 70, 160, 24),
+    title_rect,
     GTextOverflowModeTrailingEllipsis,
     GTextAlignmentCenter,
     NULL
@@ -955,7 +970,7 @@ static void status_update(Layer *layer, GContext *ctx) {
     ctx,
     sub,
     fonts_get_system_font(FONT_KEY_GOTHIC_14),
-    GRect(20, 98, 160, 22),
+    sub_rect,
     GTextOverflowModeTrailingEllipsis,
     GTextAlignmentCenter,
     NULL
@@ -964,15 +979,21 @@ static void status_update(Layer *layer, GContext *ctx) {
 
 static void footer_update(Layer *layer, GContext *ctx) {
   GRect bounds = layer_get_bounds(layer);
+  int fw = bounds.size.w;
+  int corner = s_is_round ? 4 : 0;
   graphics_context_set_fill_color(ctx, GColorBlack);
-  graphics_fill_rect(ctx, bounds, 0, GCornerNone);
+  graphics_fill_rect(ctx, bounds, corner, s_is_round ? GCornersAll : GCornerNone);
 
   // Top 6px: 9-slot timeline bar showing cache status + rain presence at a glance.
   // 1px black top border separates the bar from white map land.
-  // 9 segments across 200px: x = 2 + i * 22, width = 20.
+  // Emery (fw=200): 9 segments, x = 2 + i * 22, width = 20.
+  // Gabbro (fw=164): 9 segments, x = 2 + i * 18, width = 16.
+  const int bar_margin = 2;
+  const int bar_gap = 2;
+  int seg_w = (fw - 2 * bar_margin - (SLOT_COUNT - 1) * bar_gap) / SLOT_COUNT;
   int i;
   for (i = 0; i < SLOT_COUNT; i++) {
-    int x = 2 + i * 22;
+    int x = bar_margin + i * (seg_w + bar_gap);
     SlotState sst = s_slots[i].state;
     GColor c = GColorDarkGray;
     if (sst == SLOT_READY) {
@@ -984,23 +1005,28 @@ static void footer_update(Layer *layer, GContext *ctx) {
     }
     if (i == s_cursor) {
       graphics_context_set_fill_color(ctx, s_playing ? GColorChromeYellow : GColorWhite);
-      graphics_fill_rect(ctx, GRect(x, 1, 20, 2), 0, GCornerNone);
+      graphics_fill_rect(ctx, GRect(x, 1, seg_w, 2), 0, GCornerNone);
       graphics_context_set_fill_color(ctx, c);
-      graphics_fill_rect(ctx, GRect(x, 3, 20, 3), 0, GCornerNone);
+      graphics_fill_rect(ctx, GRect(x, 3, seg_w, 3), 0, GCornerNone);
     } else {
       graphics_context_set_fill_color(ctx, c);
-      graphics_fill_rect(ctx, GRect(x, 3, 20, 2), 0, GCornerNone);
+      graphics_fill_rect(ctx, GRect(x, 3, seg_w, 2), 0, GCornerNone);
     }
   }
 
   // Bottom 22px: Time + offset on left, explicit status badge (RAIN / DRY / ... / N/A) on right.
+  GFont font = fonts_get_system_font(s_is_round ? FONT_KEY_GOTHIC_14_BOLD : FONT_KEY_GOTHIC_18_BOLD);
+  int text_y = s_is_round ? 6 : 5;
+  int text_h = s_is_round ? 18 : 22;
+  GRect full_text = GRect(4, text_y, fw - 8, text_h);
+
   if (!s_bt_connected) {
     graphics_context_set_text_color(ctx, GColorSunsetOrange);
     graphics_draw_text(
       ctx,
       "No phone",
-      fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD),
-      GRect(4, 5, 192, 22),
+      font,
+      full_text,
       GTextOverflowModeTrailingEllipsis,
       GTextAlignmentCenter,
       NULL
@@ -1013,8 +1039,8 @@ static void footer_update(Layer *layer, GContext *ctx) {
     graphics_draw_text(
       ctx,
       "Connecting...",
-      fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD),
-      GRect(4, 5, 192, 22),
+      font,
+      full_text,
       GTextOverflowModeTrailingEllipsis,
       GTextAlignmentCenter,
       NULL
@@ -1030,8 +1056,8 @@ static void footer_update(Layer *layer, GContext *ctx) {
     graphics_draw_text(
       ctx,
       msg,
-      fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD),
-      GRect(4, 5, 192, 22),
+      font,
+      full_text,
       GTextOverflowModeTrailingEllipsis,
       GTextAlignmentCenter,
       NULL
@@ -1080,6 +1106,7 @@ static void footer_update(Layer *layer, GContext *ctx) {
     badge_col = GColorSunsetOrange;
   }
 
+  int badge_x = fw - 60;
   int left_x = 6;
   if (s_playing && s_play_icon_path) {
     graphics_context_set_fill_color(ctx, GColorChromeYellow);
@@ -1091,8 +1118,8 @@ static void footer_update(Layer *layer, GContext *ctx) {
   graphics_draw_text(
     ctx,
     left_buf,
-    fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD),
-    GRect(left_x, 5, 140 - left_x, 22),
+    font,
+    GRect(left_x, text_y, badge_x - left_x, text_h),
     GTextOverflowModeTrailingEllipsis,
     GTextAlignmentLeft,
     NULL
@@ -1102,8 +1129,8 @@ static void footer_update(Layer *layer, GContext *ctx) {
   graphics_draw_text(
     ctx,
     badge,
-    fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD),
-    GRect(140, 5, 54, 22),
+    font,
+    GRect(badge_x, text_y, 54, text_h),
     GTextOverflowModeTrailingEllipsis,
     GTextAlignmentRight,
     NULL
@@ -1112,25 +1139,35 @@ static void footer_update(Layer *layer, GContext *ctx) {
 
 static void window_load(Window *window) {
   Layer *root = window_get_root_layer(window);
+  GRect root_bounds = layer_get_bounds(root);
   window_set_background_color(window, GColorWhite);
 
-  s_map_layer = bitmap_layer_create(GRect(0, 0, RADAR_PX, RADAR_PX));
+  // Emery: 200x228 with a 200x200 radar and a 200x28 footer below it.
+  // Gabbro: 260x260 round; radar fills the whole canvas and the footer is a
+  // narrower centered overlay near the bottom so its text stays inside the circle.
+  s_is_round = (root_bounds.size.w == root_bounds.size.h);
+  s_radar_px = root_bounds.size.w;
+  GRect footer_frame = s_is_round
+                         ? GRect((s_radar_px - 164) / 2, 200, 164, FOOTER_PX)
+                         : GRect(0, s_radar_px, s_radar_px, FOOTER_PX);
+
+  s_map_layer = bitmap_layer_create(GRect(0, 0, s_radar_px, s_radar_px));
   bitmap_layer_set_background_color(s_map_layer, GColorLightGray);
   layer_add_child(root, bitmap_layer_get_layer(s_map_layer));
 
-  s_rain_layer = layer_create(GRect(0, 0, RADAR_PX, RADAR_PX));
+  s_rain_layer = layer_create(GRect(0, 0, s_radar_px, s_radar_px));
   layer_set_update_proc(s_rain_layer, rain_update);
   layer_add_child(root, s_rain_layer);
 
-  s_cross_layer = layer_create(GRect(0, 0, RADAR_PX, RADAR_PX));
+  s_cross_layer = layer_create(GRect(0, 0, s_radar_px, s_radar_px));
   layer_set_update_proc(s_cross_layer, cross_update);
   layer_add_child(root, s_cross_layer);
 
-  s_status_layer = layer_create(GRect(0, 0, RADAR_PX, RADAR_PX));
+  s_status_layer = layer_create(GRect(0, 0, s_radar_px, s_radar_px));
   layer_set_update_proc(s_status_layer, status_update);
   layer_add_child(root, s_status_layer);
 
-  s_footer_layer = layer_create(GRect(0, RADAR_PX, RADAR_PX, FOOTER_PX));
+  s_footer_layer = layer_create(footer_frame);
   layer_set_update_proc(s_footer_layer, footer_update);
   layer_add_child(root, s_footer_layer);
 

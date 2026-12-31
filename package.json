@@ -22,7 +22,8 @@
     "manifestVersion": 2,
     "enableMultiJS": true,
     "targetPlatforms": [
-      "emery"
+      "emery",
+      "gabbro"
     ],
     "capabilities": [
       "location",

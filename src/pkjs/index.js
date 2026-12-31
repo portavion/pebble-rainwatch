@@ -14,7 +14,19 @@ function getClay() {
   return _clay;
 }
 
-var RADAR_PX = 200;
+// Radar canvas size matches the watch screen so the C renderer writes the
+// basemap and rain overlay 1:1 with no scaling. Emery: 200x200, Gabbro: 260x260.
+function detectRadarPx() {
+  try {
+    var info = Pebble.getActiveWatchInfo();
+    if (info && info.platform === "gabbro") {
+      return 260;
+    }
+  } catch (e) {}
+  return 200;
+}
+
+var RADAR_PX = detectRadarPx();
 var CHUNK = 4000;
 var MAX_PREFETCH_CONCURRENCY = 4;
 var CATALOG_TTL_MS = 10 * 60 * 1000;
@@ -1239,6 +1251,7 @@ function pushCachedRadarSnapshot(sid) {
 }
 
 Pebble.addEventListener("ready", function () {
+  RADAR_PX = detectRadarPx();
   var hadCachedGps = Boolean(loadCachedGps());
   applySaved();
   state.sessionId = 1;
